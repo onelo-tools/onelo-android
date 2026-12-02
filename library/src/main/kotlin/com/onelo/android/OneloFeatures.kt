@@ -138,6 +138,9 @@ class OneloFeatures internal constructor(
     // whole-map SWAP, so publishing the new reference via volatile is sufficient.
     @Volatile private var cache: Map<String, ResolvedFeature> = emptyMap()
     @Volatile private var configVersion: Int = 0
+    // #1386 — plan limits (`limits: {name: int}`) from the same snapshots as `cache`,
+    // bound to the same identity. Read-only map, swapped whole under [lock].
+    @Volatile private var planLimits: Map<String, Int> = emptyMap()
     // Concurrent set: feature()/declare() add from any thread; batchPing() iterates.
     private val discovered: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
 
@@ -293,9 +296,17 @@ class OneloFeatures internal constructor(
             .filter { (_, f) -> f.status == FeatureStatus.ENABLED || f.status == FeatureStatus.NEW || f.status == FeatureStatus.BETA }
             .map { it.key }
 
+    /** The current user's plan limits (name → whole number, e.g. `projects: 50`),
+     *  read-only. Empty when the plan has none or nothing was resolved yet. */
+    val limits: Map<String, Int> get() = planLimits
+
+    /** One plan limit of the current user, or null when the plan does not set it. */
+    fun getLimit(name: String): Int? = planLimits[name]
+
     fun invalidateCache() {
         synchronized(lock) {
             cache = emptyMap()
+            planLimits = emptyMap()
             configVersion = 0
             identity.value = identity.value.copy(confirmed = false)
         }
@@ -385,7 +396,9 @@ class OneloFeatures internal constructor(
             if (identityBound && cur.userId == uid) { userId = uid; return }
             identityBound = true
             userId = uid
-            cache = readDiskCache(uid) ?: emptyMap()
+            val stored = readDiskCache(uid)
+            cache = stored?.features ?: emptyMap()
+            planLimits = stored?.limits ?: emptyMap()
             configVersion = 0
             identity.value = Identity(cur.generation + 1, uid, false)
             _updates.update { it + 1 }
@@ -393,14 +406,18 @@ class OneloFeatures internal constructor(
     }
 
     /** Apply a server-confirmed snapshot captured under generation [gen] for [uid].
-     *  Dropped (false) when the identity moved on meanwhile. */
-    private fun applyConfirmed(gen: Int, uid: String?, features: Map<String, Any?>?, version: Int?): Boolean {
+     *  Dropped (false) when the identity moved on meanwhile. [limits] is the
+     *  snapshot's raw `limits` value: an object replaces the plan limits, anything
+     *  else (absent, null, wrong type) keeps the last ones (#1386). */
+    private fun applyConfirmed(gen: Int, uid: String?, features: Map<String, Any?>?, version: Int?, limits: Any?): Boolean {
         synchronized(lock) {
             if (identity.value.generation != gen) return false
+            val nextLimits = parseLimits(limits)?.takeIf { it != planLimits }
+            if (nextLimits != null) planLimits = nextLimits
             if (features != null) {
                 cache = features.mapNotNull { (k, v) -> parseFeature(v)?.let { k to it } }.toMap()
-                _updates.update { it + 1 }
             }
+            if (features != null || nextLimits != null) _updates.update { it + 1 }
             version?.let { configVersion = it }
             if (features != null) writeDiskCache(uid)
             identity.value = identity.value.copy(confirmed = true)
@@ -439,7 +456,7 @@ class OneloFeatures internal constructor(
             }
             return
         }
-        applyConfirmed(current.generation, current.userId, features, version)
+        applyConfirmed(current.generation, current.userId, features, version, data["limits"])
     }
 
     /** SSE `discovery_requested` — re-announce declared slugs to the registry.
@@ -526,7 +543,7 @@ class OneloFeatures internal constructor(
             if (response.status !in 200..299) return
             @Suppress("UNCHECKED_CAST")
             val features = response.body["features"] as? Map<String, Any?> ?: return
-            if (!applyConfirmed(gen, uid, features, (response.body["config_version"] as? Number)?.toInt())) return
+            if (!applyConfirmed(gen, uid, features, (response.body["config_version"] as? Number)?.toInt(), response.body["limits"])) return
             maybeWarnAnonymous(response.body)
         } catch (_: Exception) {
             // Offline: keep the current snapshot; ready() is bounded by its timeout.
@@ -575,7 +592,7 @@ class OneloFeatures internal constructor(
             @Suppress("UNCHECKED_CAST")
             val features = if (data["up_to_date"] == true) null else data["features"] as? Map<String, Any?>
             if (features != null) {
-                applyConfirmed(gen, uid, features, version)
+                applyConfirmed(gen, uid, features, version, data["limits"])
             } else if (data["up_to_date"] == true) {
                 synchronized(lock) {
                     if (identity.value.generation == gen && identity.value.confirmed) version?.let { configVersion = it }
@@ -612,6 +629,31 @@ class OneloFeatures internal constructor(
         )
     }
 
+    /** Decodes a snapshot's `limits` (resolve/poll/SSE + disk cache). Null when [raw]
+     *  is not an object — the caller then keeps the last map. Only whole numbers
+     *  that fit in Int survive; strings, bools, fractions, null and nested objects
+     *  are dropped (org.json hands numbers over as Int/Long/Double/BigDecimal). */
+    private fun parseLimits(raw: Any?): Map<String, Int>? {
+        val m = raw as? Map<*, *> ?: return null
+        val out = LinkedHashMap<String, Int>()
+        for ((k, v) in m) {
+            val name = k as? String ?: continue
+            wholeInt(v)?.let { out[name] = it }
+        }
+        return java.util.Collections.unmodifiableMap(out)
+    }
+
+    private fun wholeInt(v: Any?): Int? = when (v) {
+        is Int -> v
+        is Long, is Short, is Byte -> (v as Number).toLong().takeIf { it in Int.MIN_VALUE..Int.MAX_VALUE }?.toInt()
+        is Double, is Float -> (v as Number).toDouble().let { d ->
+            if (d.isFinite() && d == Math.floor(d) && d >= Int.MIN_VALUE && d <= Int.MAX_VALUE) d.toInt() else null
+        }
+        is java.math.BigDecimal -> runCatching { v.intValueExact() }.getOrNull()
+        is java.math.BigInteger -> runCatching { v.intValueExact() }.getOrNull()
+        else -> null
+    }
+
     private fun parseStatus(s: String): FeatureStatus? = when (s.lowercase()) {
         "enabled"     -> FeatureStatus.ENABLED
         "disabled"    -> FeatureStatus.DISABLED
@@ -631,16 +673,21 @@ class OneloFeatures internal constructor(
     /** [userId]'s persisted snapshot (instant, unconfirmed cold-start render), or null
      *  when there's no context / no stored entry / a corrupt entry. Its stored
      *  config_version is deliberately not used as a cursor (#737). */
-    private fun readDiskCache(userId: String?): Map<String, ResolvedFeature>? {
+    private class StoredSnapshot(val features: Map<String, ResolvedFeature>, val limits: Map<String, Int>)
+
+    private fun readDiskCache(userId: String?): StoredSnapshot? {
         val raw = prefs?.getString(cacheKey(userId), null) ?: return null
         return try {
-            val featuresObj = JSONObject(raw).optJSONObject("features") ?: return null
+            val root = JSONObject(raw)
+            val featuresObj = root.optJSONObject("features") ?: return null
             val next = mutableMapOf<String, ResolvedFeature>()
             for (key in featuresObj.keys()) {
                 val entry = featuresObj.optJSONObject(key) ?: continue
                 parseFeature(jsonObjToMap(entry))?.let { next[key] = it }
             }
-            next
+            // An entry written before #1386 has no `limits` → empty.
+            val limits = root.optJSONObject("limits")?.let { parseLimits(jsonObjToMap(it)) } ?: emptyMap()
+            StoredSnapshot(next, limits)
         } catch (_: Exception) { null /* corrupt cache → start empty; network fills it in */ }
     }
 
@@ -652,7 +699,11 @@ class OneloFeatures internal constructor(
             cache.forEach { (k, v) -> featuresObj.put(k, JSONObject(featureToWire(v))) }
             p.edit().putString(
                 cacheKey(userId),
-                JSONObject().put("config_version", configVersion).put("features", featuresObj).toString()
+                JSONObject()
+                    .put("config_version", configVersion)
+                    .put("features", featuresObj)
+                    .put("limits", JSONObject(planLimits))
+                    .toString()
             ).apply()
         } catch (_: Exception) {}
     }

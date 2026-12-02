@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.62.0] — 2026-11-29
+
+### Added
+
+- Plan limits: `onelo.features.getLimit(name)` returns one named number of the current user's plan (e.g. `projects` → 50), or `null` when the plan does not set it; `onelo.features.limits` returns all of them as a read-only `Map<String, Int>`. They arrive with every feature snapshot (resolve, the live stream's `connected` / `features_updated`, poll), follow the same identity rules as features (another user's or a late previous-user answer never applies, sign-in of another user and sign-out drop them, `invalidateCache()` clears them), are kept in the same per-user disk entry as features, and a change of limits alone ticks `updates` so Compose recomposes (#1386).
+
 ## [1.61.0] — 2026-11-18
 
 ### Added
