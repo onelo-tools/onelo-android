@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.62.1] — 2026-12-26
+
+### Fixed
+
+- In apps minified with R8, uncaught errors thrown inside the SDK were reported as the app's own errors. The AAR now carries its own R8 rules (`proguard.txt`) that keep the names of the `com.onelo.android` classes, so these errors are told apart again. R8 applies the rules by itself; you add nothing to your app, and unused SDK code is still removed (#1901).
+
 ## [1.62.0] — 2026-11-29
 
 ### Added

@@ -1,3 +1,5 @@
+import com.android.build.api.artifact.SingleArtifact
+
 plugins {
     id("com.android.library")
     id("org.jetbrains.kotlin.android")
@@ -12,7 +14,7 @@ plugins {
 // namespace verified on central.sonatype.com). `version` is the line the Publish
 // SDK / Release workflows grep, so keep the `version = "…"` shape.
 group = "tools.onelo"
-version = "1.62.0"
+version = "1.62.1"
 
 android {
     namespace = "com.onelo.android"
@@ -21,6 +23,7 @@ android {
     defaultConfig {
         minSdk = 24
         targetSdk = 34
+        consumerProguardFiles("consumer-rules.pro")
     }
 
     compileOptions {
@@ -31,10 +34,39 @@ android {
     kotlinOptions {
         jvmTarget = "17"
     }
+
+    // The app ConsumerRulesTest minifies together with the SDK (#1901).
+    sourceSets["test"].kotlin.srcDir("src/test/r8")
+
     // NB: no `android.publishing.singleVariant` here — the vanniktech plugin's
     // auto-detected AndroidSingleVariantLibrary configures the `release` variant +
     // sources jar itself. Declaring it here as well makes AGP throw "variant is
     // already published".
+}
+
+// #1901 — ConsumerRulesTest checks the rules an app really receives: the release
+// AAR's own proguard.txt, applied by the very R8 this AGP version ships. So every
+// unit-test run builds the release AAR first and gets both paths as system properties.
+val releaseAar = objects.fileProperty()
+androidComponents {
+    onVariants(selector().withBuildType("release")) { variant ->
+        releaseAar.set(variant.artifacts.get(SingleArtifact.AAR))
+    }
+}
+// R8 lives in AGP's `builder` artifact, already on the root project's plugin classpath.
+val r8Jar = provider {
+    rootProject.buildscript.configurations["classpath"].resolvedConfiguration.resolvedArtifacts
+        .single { it.moduleVersion.id.group == "com.android.tools.build" && it.name == "builder" }
+        .file
+}
+tasks.withType<Test>().configureEach {
+    inputs.file(releaseAar).withPropertyName("releaseAar").withPathSensitivity(PathSensitivity.NONE)
+    inputs.file(r8Jar).withPropertyName("r8Jar").withPathSensitivity(PathSensitivity.NONE)
+    jvmArgumentProviders.add(
+        CommandLineArgumentProvider {
+            listOf("-Donelo.releaseAar=${releaseAar.get().asFile}", "-Donelo.r8Jar=${r8Jar.get()}")
+        },
+    )
 }
 
 dependencies {
